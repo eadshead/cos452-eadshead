@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Capstone - Ethan Adshead</title>
+    <style>
+        html,
+        body {
+            height: 100%;
+            margin: 0;
+        }
+
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+    </style>
+</head>
+
+<body>
+    <canvas id="gl-canvas"></canvas>
+    <script>
+        const canvas = document.getElementById("gl-canvas");
+        const gl = canvas.getContext("webgl2");
+        if (!gl) throw new Error("WebGL2 is not available on this device/browser.");
+
+        //LOAD TEXTURE IMAGES
+
+        function createTexture(img, flip = true) {
+            const glTex = gl.createTexture();
+            img.onload = () => {
+                gl.bindTexture(gl.TEXTURE_2D, glTex);
+                gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            };
+            return glTex;
+        }
+
+        const image = new Image();
+        image.src = "Head.png";
+        const texture = createTexture(image, false);
+
+        const backgroundImage = new Image();
+        backgroundImage.src = "background.png";
+        const background = createTexture(backgroundImage);
+
+        const foregroundImage = new Image();
+        foregroundImage.src = "foreground.png";
+        const foreground = createTexture(foregroundImage);
+
+        //SHADER DECLARATIONS
+
+        const vertexSource = `#version 300 es
+      in vec3 a_position;
+      in vec2 a_uv;
+      uniform mat4 u_mvp; //transformation matrix
+      out vec2 v_uv;
+      void main() {
+        gl_Position = u_mvp * vec4(a_position, 1.0); //transform position vector
+        v_uv = a_uv;
+      }`;
+
+        const vertexBackground = `#version 300 es
+      in vec2 a_position;
+      in vec2 a_uv;
+      uniform float u_sf; //scale factor
+      uniform vec2 u_off; //offset
+      out vec2 v_uv;
+      void main() {
+        gl_Position = vec4(a_position, 0.0, 1.0);
+        v_uv = u_sf * a_uv + u_off; //calculate uv after zooming
+      }`;
+
+        const vertexForeground = `#version 300 es
+      in vec2 a_position;
+      in vec2 a_uv;
+      uniform float u_sf;
+      uniform vec2 u_off;
+      out vec2 v_uv;
+      void main() {
+        gl_Position = vec4(a_position, -1.0, 1.0);
+        v_uv = u_sf * a_uv + u_off; //calculate uv after zooming
+      }`;
+
+        const fragmentSource = `#version 300 es
+      precision mediump float;
+      in vec2 v_uv;
+      uniform sampler2D u_texture;
+      out vec4 outColor;
+      void main() { outColor = texture(u_texture, v_uv); }`;
+
+        //CREATE PROGRAM AND LINK SHADERS TO IT
+
+        function createShader(gl, type, source) {
+            const shader = gl.createShader(type);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+                throw new Error("Shader failed to compile: " + gl.getShaderInfoLog(shader));
+            }
+            return shader;
+        }
+        function createProgram(gl, vsSource, fsSource) {
+            const program = gl.createProgram();
+            gl.attachShader(program, createShader(gl, gl.VERTEX_SHADER, vsSource));
+            gl.attachShader(program, createShader(gl, gl.FRAGMENT_SHADER, fsSource));
+            gl.linkProgram(program);
+            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+                throw new Error("Program failed to link: " + gl.getProgramInfoLog(program));
+            }
+            return program;
+        }
+
+        const program = createProgram(gl, vertexSource, fragmentSource);
+        const programBackground = createProgram(gl, vertexBackground, fragmentSource);
+        const programForeground = createProgram(gl, vertexForeground, fragmentSource);
+
+        //POSITION INFORMATION (3 floats per vertex, 3 vertices per triangle, 2 triangles per square, 6 squares per cube)
+
+        function translation(tx, ty, tz) { return new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, tz, 1]); }
+        function rotationX(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([1, 0, 0, 0, 0, c, s, 0, 0, -s, c, 0, 0, 0, 0, 1]); }
+        function rotationY(a) { const c = Math.cos(a), s = Math.sin(a); return new Float32Array([c, 0, -s, 0, 0, 1, 0, 0, s, 0, c, 0, 0, 0, 0, 1]); }
+        function perspective(fovy, aspect, near, far) { const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far); return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]); }
+        function multiply(a, b) { const o = new Float32Array(16); for (let c = 0; c < 4; c++)for (let r = 0; r < 4; r++) { let s = 0; for (let k = 0; k < 4; k++)s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s; } return o; }
+
+        function createModel() {
+            //50 vertices; 150 floats
+            const p = [
+                //0-4/1-5
+                [0.1, 0.5, -0.1], [-0.1, 0.5, -0.1], [0.1, 0.5, 0.1], [-0.1, 0.5, 0.1], [0.1, 0.3, -0.1],
+                //5-9/6-10
+                [-0.1, 0.3, -0.1], [0.1, 0.3, 0.1], [-0.1, 0.3, 0.1], [-0.15, 0.3, -0.1], [0.15, 0.3, -0.1],
+                //10-14/11-15
+                [-0.15, 0, -0.1], [0.15, 0, -0.1], [-0.15, 0, 0.1], [0.15, 0, 0.1], [-0.15, 0.3, 0.1],
+                //15-19/16-20
+                [0.15, 0.3, 0.1], [-0.25, 0.3, -0.1], [-0.25, 0.3, 0.1], [-0.25, 0, -0.1], [-0.25, 0, 0.1],
+                //20-24/21-25
+                [0.25, 0.3, -0.1], [0.25, 0.3, 0.1], [0.25, 0, -0.1], [0.25, 0, 0.1], [-0.15, -0.1, -0.1],
+                //25-29/26-30
+                [-0.25, -0.1, -0.1], [-0.15, -0.1, 0.1], [-0.25, -0.1, 0.1], [0.25, -0.1, -0.1], [0.25, -0.1, 0.1],
+                //30-34/31-35
+                [0.15, -0.1, -0.1], [0.15, -0.1, 0.1], [0.15, -0.4, -0.1], [0.15, -0.4, 0.1], [-0.15, -0.4, -0.1],
+                //35-39/36-40
+                [-0.15, -0.4, 0.1], [-0.05, -0.4, -0.1], [-0.15, -0.5, -0.1], [-0.05, -0.5, -0.1], [-0.15, -0.4, 0.15],
+                //40-44/41-45
+                [-0.05, -0.4, 0.15], [-0.15, -0.5, 0.15], [-0.05, -0.5, 0.15], [0.05, -0.4, -0.1], [0.15, -0.4, 0.15],
+                //45-49/46-50
+                [0.05, -0.4, 0.15], [0.05, -0.5, -0.1], [0.15, -0.5, -0.1], [0.05, -0.5, 0.15], [0.15, -0.5, 0.15],
+                //50-51/51-52
+                [-0.05, -0.4, 0.1], [0.05, -0.4, 0.1],
+            ];
+
+            const faces = [
+                { idx: [2, 3, 1, 0], tX: 0, tY: 40, tW: 20, tH: 20 }, //Face 1 - Head +y
+                { idx: [6, 7, 3, 2], tX: 0, tY: 0, tW: 20, tH: 20 }, //Face 2 - Head +z
+                { idx: [7, 5, 1, 3], tX: 20, tY: 0, tW: 20, tH: 20 }, //Face 3 - Head -x
+                { idx: [4, 6, 2, 0], tX: 0, tY: 20, tW: 20, tH: 20 }, //Face 4 - Head +x
+                { idx: [5, 4, 0, 1], tX: 20, tY: 20, tW: 20, tH: 20 }, //Face 5 - Head -z
+                { idx: [14, 17, 16, 8], tX: 20, tY: 40, tW: 10, tH: 20 }, //Face 6 - Left arm +y
+                { idx: [18, 19, 17, 16], tX: 70, tY: 0, tW: 20, tH: 30 }, //Face 7 - Left arm -x
+                { idx: [12, 19, 17, 14], tX: 80, tY: 30, tW: 10, tH: 30 }, //Face 8 - Left arm +z
+                { idx: [18, 10, 8, 16], tX: 70, tY: 30, tW: 10, tH: 30 }, //Face 9 - Left arm -z
+                { idx: [10, 11, 9, 8], tX: 40, tY: 30, tW: 30, tH: 30 }, //Face 10 - Torso -z
+                { idx: [14, 15, 9, 8], tX: 40, tY: 60, tW: 30, tH: 20 }, //Face 11 - Torso +y
+                { idx: [13, 12, 14, 15], tX: 40, tY: 0, tW: 30, tH: 30 }, //Face 12 - Torso +z
+                { idx: [22, 11, 9, 20], tX: 70, tY: 30, tW: 10, tH: 30 }, //Face 13 - Right arm -z
+                { idx: [15, 21, 20, 9], tX: 20, tY: 40, tW: 10, tH: 20 }, //Face 14 - Right arm +y
+                { idx: [13, 23, 21, 15], tX: 80, tY: 30, tW: 10, tH: 30 }, //Face 15 - Right arm +z
+                { idx: [22, 23, 21, 20], tX: 70, tY: 0, tW: 20, tH: 30 }, //Face 16 - Right arm +x
+                { idx: [25, 24, 10, 18], tX: 30, tY: 50, tW: 10, tH: 10 }, //Face 17 - Left hand -z
+                { idx: [25, 27, 19, 18], tX: 0, tY: 60, tW: 20, tH: 10 }, //Face 18 - Left hand -x
+                { idx: [26, 27, 19, 12], tX: 30, tY: 40, tW: 10, tH: 10 }, //Face 19 - Left hand +z
+                { idx: [24, 25, 27, 26], tX: 20, tY: 60, tW: 10, tH: 20 }, //Face 20 - Left hand -y
+                { idx: [28, 30, 11, 22], tX: 30, tY: 50, tW: 10, tH: 10 }, //Face 21 - Right hand -z
+                { idx: [28, 29, 23, 22], tX: 0, tY: 60, tW: 20, tH: 10 }, //Face 22 - Right hand +x
+                { idx: [30, 28, 29, 31], tX: 20, tY: 60, tW: 10, tH: 20 }, //Face 23 - Right hand -y
+                { idx: [31, 29, 23, 13], tX: 30, tY: 40, tW: 10, tH: 10 }, //Face 24 - Right hand +z
+                { idx: [34, 32, 11, 10], tX: 90, tY: 40, tW: 30, tH: 40 }, //Face 25 - Legs -z
+                { idx: [34, 35, 12, 10], tX: 120, tY: 40, tW: 20, tH: 40 }, //Face 26 - Legs -x
+                { idx: [33, 35, 12, 13], tX: 90, tY: 0, tW: 30, tH: 40 }, //Face 27 - Legs +z
+                { idx: [32, 33, 13, 11], tX: 120, tY: 0, tW: 20, tH: 40 }, //Face 28 - Legs +x
+                { idx: [43, 36, 50, 51], tX: 30, tY: 60, tW: 10, tH: 20 }, //Face 41 - Legs -y
+                { idx: [37, 38, 36, 34], tX: 10, tY: 70, tW: 10, tH: 10 }, //Face 29 - Left foot -z
+                { idx: [41, 37, 34, 39], tX: 20, tY: 90, tW: 25, tH: 10 }, //Face 30 - Left foot -x
+                { idx: [40, 39, 34, 36], tX: 0, tY: 80, tW: 10, tH: 25 }, //Face 31 - Left foot +y
+                { idx: [41, 42, 40, 39], tX: 0, tY: 70, tW: 10, tH: 10 }, //Face 32 - Left foot +z
+                { idx: [37, 38, 42, 41], tX: 10, tY: 80, tW: 10, tH: 25 }, //Face 33 - Left foot -y
+                { idx: [38, 42, 40, 36], tX: 20, tY: 80, tW: 25, tH: 10 }, //Face 34 - Left foot +x
+                { idx: [46, 47, 32, 43], tX: 10, tY: 70, tW: 10, tH: 10 }, //Face 35 - Right foot -z
+                { idx: [48, 46, 43, 45], tX: 20, tY: 90, tW: 25, tH: 10 }, //Face 36 - Right foot -x
+                { idx: [44, 45, 43, 32], tX: 0, tY: 80, tW: 10, tH: 25 }, //Face 37 - Right foot +y
+                { idx: [48, 49, 44, 45], tX: 0, tY: 70, tW: 10, tH: 10 }, //Face 38 - Right foot +z
+                { idx: [46, 47, 49, 48], tX: 10, tY: 80, tW: 10, tH: 25 }, //Face 39 - Right foot -y
+                { idx: [47, 49, 44, 32], tX: 20, tY: 80, tW: 25, tH: 10 }, //Face 40 - Right foot +x
+            ];
+
+            //calculate the UVs for an individual texture
+            const uvMinMax = (imgW, imgH, tX, tY, tW, tH) => {
+                const minX = tX / imgW,
+                    minY = tY / imgH,
+                    maxX = (tX + tW) / imgW,
+                    maxY = (tY + tH) / imgH;
+                return [
+                    [maxX, maxY],
+                    [minX, maxY],
+                    [minX, minY],
+                    [maxX, maxY],
+                    [minX, minY],
+                    [maxX, minY],
+                ];
+            }
+
+            //put all the data together for the VBO
+            const out = [];
+            faces.forEach((f, fI) => {
+                const [a, b, c, d] = f.idx;
+                //vertices for each face's 2 triangles (they share a and c)
+                [a, b, c, a, c, d].forEach((vI, uvI) => {
+                    const currUVs = uvMinMax(
+                        image.naturalWidth, //uvmap width
+                        image.naturalHeight, //uvmap height
+                        faces[fI].tX, //texture x offset
+                        faces[fI].tY, //texture y offset
+                        faces[fI].tW, //texture width
+                        faces[fI].tH //texture height
+                    );
+                    //pos           uv
+                    out.push(...p[vI], ...currUVs[uvI]);
+                });
+            });
+            return new Float32Array(out);
+        }
+
+        //bytes 0-2: position (vec3)
+        //bytes 3-4: uv (vec2)
+        //total stride = 5
+
+        const vaoModel = gl.createVertexArray();
+        gl.bindVertexArray(vaoModel);
+        const data = createModel();
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+        const F = Float32Array.BYTES_PER_ELEMENT,
+            //3 pos and 2 uv components add to 5 floats
+            stride = 5 * F;
+
+        //offset = 0, 3 floats/bytes
+        const aPosition = gl.getAttribLocation(program, "a_position");
+        gl.enableVertexAttribArray(aPosition);
+        gl.vertexAttribPointer(aPosition, 3, gl.FLOAT, false, stride, 0);
+
+        //offset = 3, 2 floats/bytes
+        const aUV = gl.getAttribLocation(program, "a_uv");
+        gl.enableVertexAttribArray(aUV);
+        gl.vertexAttribPointer(aUV, 2, gl.FLOAT, false, stride, 3 * F);
+
+        //uniforms
+        const uMVP = gl.getUniformLocation(program, "u_mvp");
+        const uTexture = gl.getUniformLocation(program, "u_texture");
+
+        //prevent overlapping faces
+        gl.enable(gl.DEPTH_TEST);
+        //allow for alpha channel
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        const imageData = new Float32Array([
+            [1.0, 1.0],
+            [1.0, 1.0],
+            [-1.0, 1.0],
+            [0, 1.0],
+            [-1.0, -1.0],
+            [0, 0],
+            [1.0, 1.0],
+            [1.0, 1.0],
+            [-1.0, -1.0],
+            [0, 0],
+            [1.0, -1.0],
+            [1.0, 0]
+        ].flat());
+        const imageStride = 4 * F;
+
+        //background image
+        const vaoBackground = gl.createVertexArray();
+        gl.bindVertexArray(vaoBackground);
+        const backgroundBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, backgroundBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, imageData, gl.STATIC_DRAW);
+
+        //offset = 0, 2 floats/bytes
+        const aPositionBackground = gl.getAttribLocation(programBackground, "a_position");
+        gl.enableVertexAttribArray(aPositionBackground);
+        gl.vertexAttribPointer(aPositionBackground, 2, gl.FLOAT, false, imageStride, 0);
+
+        //offset = 2, 2 floats/bytes
+        const aUVBackground = gl.getAttribLocation(programBackground, "a_uv");
+        gl.enableVertexAttribArray(aUVBackground);
+        gl.vertexAttribPointer(aUVBackground, 2, gl.FLOAT, false, imageStride, 2 * F);
+
+        const uSFBackground = gl.getUniformLocation(programBackground, "u_sf");
+        const uOffBackground = gl.getUniformLocation(programBackground, "u_off");
+        const uTextureBackground = gl.getUniformLocation(programBackground, "u_texture");
+
+        //foreground image
+        const vaoForeground = gl.createVertexArray();
+        gl.bindVertexArray(vaoForeground);
+        const foregroundBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, foregroundBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, imageData, gl.STATIC_DRAW);
+
+        //offset = 0, 2 floats/bytes
+        const aPositionForeground = gl.getAttribLocation(programForeground, "a_position");
+        gl.enableVertexAttribArray(aPositionForeground);
+        gl.vertexAttribPointer(aPositionForeground, 2, gl.FLOAT, false, imageStride, 0);
+
+        //offset = 2, 2 floats/bytes
+        const aUVForeground = gl.getAttribLocation(programForeground, "a_uv");
+        gl.enableVertexAttribArray(aUVForeground);
+        gl.vertexAttribPointer(aUVForeground, 2, gl.FLOAT, false, imageStride, 2 * F);
+
+        const uSFForeground = gl.getUniformLocation(programForeground, "u_sf");
+        const uOffForeground = gl.getUniformLocation(programForeground, "u_off");
+        const uTextureForeground = gl.getUniformLocation(programForeground, "u_texture");
+
+        // ---- interaction state ----
+        let angleX = 0.4, angleY = 0.6;
+        const zoomMin = -2.0, zoomMax = -4.0;
+        const zoomFactor = 1.0;
+        let zoomLevel = -3.0;
+
+        let keys = {};
+
+        //key press detection
+        addEventListener("keydown", (evt) => {
+            keys[evt.key] = true;
+            evt.preventDefault();
+        });
+        addEventListener("keyup", (evt) => {
+            keys[evt.key] = false;
+            evt.preventDefault();
+        });
+
+        //mouse functionality (rotation around x and y axes)
+        canvas.addEventListener("pointermove", (evt) => {
+            //360 degrees of rotation possible
+            angleY = evt.clientX / canvas.clientWidth * Math.PI * 2 - Math.PI;
+            //90 degrees of rotation possible
+            angleX = evt.clientY / canvas.clientHeight * Math.PI / 2 - Math.PI / 4;
+        });
+
+        //scroll wheel functionality (zoom)
+        canvas.addEventListener("wheel", (evt) => {
+            if (evt.deltaY > 0 && zoomLevel - zoomFactor >= zoomMax) zoomLevel -= zoomFactor;
+            if (evt.deltaY < 0 && zoomLevel + zoomFactor <= zoomMin) zoomLevel += zoomFactor;
+        });
+
+        let t0 = 0;
+        let trY = 0;
+        let trX = 0;
+        let sineIn = 0;
+        const xFactor = 0.001;
+        const yFactor = 0.002;
+        const modelW = 1.0;
+        const grav = 0.00001;
+        let vel = 0;
+        const jumpStrength = 0.003;
+
+        function frame(t) {
+            const dt = t - t0;
+            t0 = t;
+
+            //y position is affected by velocity over time
+            trY += vel * dt;
+
+            //velocity is affected by gravity over time but the ground (at y = 0) stops it from changing
+            if (trY > 0) vel -= grav * dt;
+            else vel = 0;
+
+            sineIn += 0.03 * dt;
+
+            //horizontal movement
+            if (keys["a"]) {
+                trX -= xFactor * dt;
+                trY += 0.01 * Math.sin(sineIn) + 0.005;
+            }
+            if (keys["d"]) {
+                trX += yFactor * dt;
+                trY += 0.01 * Math.sin(sineIn) + 0.005;
+            }
+
+            //jumping
+            if (keys[" "]) {
+                if (trY <= 0) vel = jumpStrength;
+            }
+
+            const dpr = window.devicePixelRatio || 1;
+            const w = Math.round(canvas.clientWidth * dpr);
+            const h = Math.round(canvas.clientHeight * dpr);
+            if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+            gl.viewport(0, 0, canvas.width, canvas.height);
+
+            gl.clear(gl.DEPTH_BUFFER_BIT);
+
+            //calculate transformation matrix
+            const model = multiply(rotationY(angleY), rotationX(angleX));
+            const aspect = canvas.width / canvas.height;
+            const P = perspective(50 * Math.PI / 180, aspect, 0.1, 100);
+            const Vm = translation(trX, trY, zoomLevel);
+            const mvp = multiply(multiply(P, Vm), model);
+
+            //calculate background and foreground uv scaling and offsets
+            //percent zoom level out of the total zoom range
+            const pZ = (zoomLevel - zoomMin) / (zoomMax - zoomMin);
+            //uv scale factor is inverse of zoom level
+            const uSF = (0.5 * pZ) + 0.5;
+            //x and y offset for texture uvs makes it so it doesn't keep the bottom left stuck at (0,0)
+            const uOff = [(1 - uSF) / 2, (1 - uSF) / 2];
+
+            //draw background first
+            gl.useProgram(programBackground);
+            gl.bindVertexArray(vaoBackground);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, background);
+            gl.uniform1i(uTextureBackground, 0);
+            gl.uniform1f(uSFBackground, uSF);
+            gl.uniform2fv(uOffBackground, uOff);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            gl.depthMask(true);
+
+            //draw 3d model
+            gl.useProgram(program);
+            gl.bindVertexArray(vaoModel);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.uniform1i(uTexture, 0);
+            gl.uniformMatrix4fv(uMVP, false, mvp);
+            gl.drawArrays(gl.TRIANGLES, 0, 246);
+
+            gl.depthMask(false);
+
+            //draw foreground last
+            gl.useProgram(programForeground);
+            gl.bindVertexArray(vaoForeground);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, foreground);
+            gl.uniform1i(uTextureForeground, 0);
+            gl.uniform2fv(uOffForeground, uOff);
+            gl.uniform1f(uSFForeground, uSF);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+            requestAnimationFrame(frame);
+        }
+
+        requestAnimationFrame(frame);
+    </script>
+</body>
+
+</html>
